@@ -24,10 +24,11 @@ pub struct HostDllKernel<'a> {
 ///
 /// Each method must be an `f32` kernel. The cdylib exports `export_name` as a
 /// C function that takes one pointer per parameter, an output pointer, and a
-/// length. That function copies the arrays to the GPU, launches the kernel,
-/// and copies the result back. The device module is read from this shared
-/// library. `cuda-oxide` otherwise looks in the host process executable, which
-/// is `dotnet` when .NET calls the export.
+/// length. That function reuses one CUDA context, the loaded device module, and
+/// the device buffers across calls. Each call copies the arrays to the GPU,
+/// launches the kernel, and copies the result back. The device module is read
+/// from this shared library. `cuda-oxide` otherwise looks in the host process
+/// executable, which is `dotnet` when .NET calls the export.
 ///
 /// The library is built with `cargo oxide` on Linux. `GPUSHARP_CUDA_ARCH`
 /// selects the PTX architecture and defaults to `sm_80`. `GPUSHARP_OXIDE_TARGET`
@@ -145,17 +146,25 @@ fn emit_cuda_export(export_name: &str, parameter_count: usize) -> String {
             "    let input_{index} = unsafe {{ std::slice::from_raw_parts(input_{index}, len) }};\n"
         ));
         copies.push_str(&format!(
-            "    let input_{index}_dev = cuda_core::DeviceBuffer::from_host(&stream, input_{index}).expect(\"GPUSharp could not copy an input to the GPU\");\n"
+            "    gpusharp_copy_input(&scratch.inputs[{index}], input_{index}, &stream);\n"
         ));
-        launch_args.push(format!("&input_{index}_dev"));
+        launch_args.push(format!("&scratch.inputs[{index}]"));
     }
     signature.push("out: *mut f32".to_string());
     signature.push("len: usize".to_string());
     slices.push_str("    let out = unsafe { std::slice::from_raw_parts_mut(out, len) };\n");
-    launch_args.push("&mut out_dev".to_string());
+    launch_args.push("&mut scratch.output".to_string());
 
     format!(
         "\
+fn {export_name}_loaded() -> &'static {export_name}_module::LoadedModule {{
+    static LOADED: std::sync::OnceLock<{export_name}_module::LoadedModule> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| {{
+        {export_name}_module::from_module(std::sync::Arc::clone(gpusharp_cuda_module()))
+            .expect(\"GPUSharp could not load the CUDA module\")
+    }})
+}}
+
 #[unsafe(no_mangle)]
 pub unsafe extern \"C\" fn {export_name}({}) {{
     if len == 0 {{
@@ -164,19 +173,25 @@ pub unsafe extern \"C\" fn {export_name}({}) {{
     let Ok(len_u32) = u32::try_from(len) else {{
         panic!(\"GPUSharp kernel length does not fit in u32\");
     }};
-{slices}    let ctx = cuda_core::CudaContext::new(0).expect(\"GPUSharp could not open CUDA device 0\");
+{slices}    let ctx = gpusharp_context();
     let stream = ctx.default_stream();
-{copies}    let mut out_dev = cuda_core::DeviceBuffer::<f32>::zeroed(&stream, len).expect(\"GPUSharp could not allocate the GPU output\");
-    let cuda_module = gpusharp_load_cuda_module(&ctx);
-    let module = {export_name}_module::from_module(cuda_module).expect(\"GPUSharp could not load the CUDA module\");
-    module
+    ctx.bind_to_thread()
+        .expect(\"GPUSharp could not bind the CUDA context\");
+    let module = {export_name}_loaded();
+    let mut session = GpusharpScratchGuard::new(gpusharp_take_scratch(len, {parameter_count}));
+    let scratch = session
+        .scratch
+        .as_mut()
+        .expect(\"GPUSharp scratch buffer is missing\");
+{copies}    module
         .{export_name}_kernel(
             &stream,
             cuda_core::LaunchConfig::for_num_elems(len_u32),
             {},
         )
         .expect(\"GPUSharp kernel launch failed\");
-    out_dev
+    scratch
+        .output
         .copy_to_host(&stream, out)
         .expect(\"GPUSharp could not copy the GPU output back\");
 }}
@@ -187,7 +202,7 @@ pub unsafe extern \"C\" fn {export_name}({}) {{
 }
 
 fn host_loader() -> &'static str {
-    "\
+    r#"
 #[repr(C)]
 struct GpusharpDlInfo {
     dli_fname: *const std::ffi::c_char,
@@ -196,8 +211,8 @@ struct GpusharpDlInfo {
     dli_saddr: *mut std::ffi::c_void,
 }
 
-#[link(name = \"dl\")]
-unsafe extern \"C\" {
+#[link(name = "dl")]
+unsafe extern "C" {
     fn dladdr(addr: *const std::ffi::c_void, info: *mut GpusharpDlInfo) -> i32;
 }
 
@@ -210,7 +225,7 @@ fn gpusharp_shared_library_path() -> String {
             &mut info,
         );
         if found == 0 || info.dli_fname.is_null() {
-            panic!(\"GPUSharp could not find its CUDA library\");
+            panic!("GPUSharp could not find its CUDA library");
         }
         std::ffi::CStr::from_ptr(info.dli_fname)
             .to_string_lossy()
@@ -218,26 +233,148 @@ fn gpusharp_shared_library_path() -> String {
     }
 }
 
+fn gpusharp_context() -> &'static std::sync::Arc<cuda_core::CudaContext> {
+    static CONTEXT: std::sync::OnceLock<std::sync::Arc<cuda_core::CudaContext>> =
+        std::sync::OnceLock::new();
+    CONTEXT.get_or_init(|| {
+        cuda_core::CudaContext::new(0).expect("GPUSharp could not open CUDA device 0")
+    })
+}
+
 fn gpusharp_load_cuda_module(
     ctx: &std::sync::Arc<cuda_core::CudaContext>,
 ) -> std::sync::Arc<cuda_core::CudaModule> {
     let path = gpusharp_shared_library_path();
     let bundles = cuda_core::embedded::artifact_bundles_from_binary_path(&path).unwrap_or_else(
-        |error| panic!(\"GPUSharp could not read the CUDA module from {path}: {error}\"),
+        |error| panic!("GPUSharp could not read the CUDA module from {path}: {error}"),
     );
-    let name = env!(\"CARGO_PKG_NAME\");
+    let name = env!("CARGO_PKG_NAME");
     let bundle = bundles
         .into_iter()
         .find(|bundle| bundle.name == name)
-        .unwrap_or_else(|| panic!(\"GPUSharp could not load the CUDA module {name} from {path}\"));
+        .unwrap_or_else(|| panic!("GPUSharp could not load the CUDA module {name} from {path}"));
     let embedded = cuda_core::embedded::EmbeddedModule::new(bundle).unwrap_or_else(|| {
-        panic!(\"GPUSharp could not load the CUDA module {name} from {path}\")
+        panic!("GPUSharp could not load the CUDA module {name} from {path}")
     });
-    embedded.load(ctx).unwrap_or_else(|error| {
-        panic!(\"GPUSharp could not load the CUDA module {name} from {path}: {error}\")
+    embedded
+        .load(ctx)
+        .unwrap_or_else(|error| panic!("GPUSharp could not load the CUDA module {name} from {path}: {error}"))
+}
+
+fn gpusharp_cuda_module() -> &'static std::sync::Arc<cuda_core::CudaModule> {
+    static MODULE: std::sync::OnceLock<std::sync::Arc<cuda_core::CudaModule>> =
+        std::sync::OnceLock::new();
+    MODULE.get_or_init(|| gpusharp_load_cuda_module(gpusharp_context()))
+}
+
+struct GpusharpScratch {
+    len: usize,
+    inputs: Vec<cuda_core::DeviceBuffer<f32>>,
+    output: cuda_core::DeviceBuffer<f32>,
+}
+
+struct GpusharpPool {
+    scratch: Option<GpusharpScratch>,
+    busy: bool,
+}
+
+fn gpusharp_pool() -> &'static (std::sync::Mutex<GpusharpPool>, std::sync::Condvar) {
+    static POOL: std::sync::OnceLock<(std::sync::Mutex<GpusharpPool>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        (
+            std::sync::Mutex::new(GpusharpPool {
+                scratch: None,
+                busy: false,
+            }),
+            std::sync::Condvar::new(),
+        )
     })
 }
-"
+
+fn gpusharp_prepare_scratch(
+    current: Option<GpusharpScratch>,
+    len: usize,
+    input_count: usize,
+) -> GpusharpScratch {
+    let stream = gpusharp_context().default_stream();
+    let mut scratch = match current {
+        Some(scratch) if scratch.len == len => scratch,
+        _ => GpusharpScratch {
+            len,
+            inputs: Vec::new(),
+            output: cuda_core::DeviceBuffer::<f32>::zeroed(&stream, len)
+                .expect("GPUSharp could not allocate the GPU output"),
+        },
+    };
+    while scratch.inputs.len() < input_count {
+        scratch.inputs.push(
+            cuda_core::DeviceBuffer::<f32>::zeroed(&stream, len)
+                .expect("GPUSharp could not allocate a GPU input"),
+        );
+    }
+    scratch
+}
+
+fn gpusharp_take_scratch(len: usize, input_count: usize) -> GpusharpScratch {
+    let (lock, ready) = gpusharp_pool();
+    let current = {
+        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while guard.busy {
+            guard = ready.wait(guard).unwrap_or_else(|error| error.into_inner());
+        }
+        guard.busy = true;
+        guard.scratch.take()
+    };
+    gpusharp_prepare_scratch(current, len, input_count)
+}
+
+fn gpusharp_return_scratch(scratch: GpusharpScratch) {
+    let (lock, ready) = gpusharp_pool();
+    {
+        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        guard.scratch = Some(scratch);
+        guard.busy = false;
+    }
+    ready.notify_one();
+}
+
+struct GpusharpScratchGuard {
+    scratch: Option<GpusharpScratch>,
+}
+
+impl GpusharpScratchGuard {
+    fn new(scratch: GpusharpScratch) -> Self {
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+}
+
+impl Drop for GpusharpScratchGuard {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take() {
+            gpusharp_return_scratch(scratch);
+        }
+    }
+}
+
+fn gpusharp_copy_input(
+    buffer: &cuda_core::DeviceBuffer<f32>,
+    host: &[f32],
+    stream: &cuda_core::CudaStream,
+) {
+    let status = unsafe {
+        cuda_core::sys::cuMemcpyHtoDAsync_v2(
+            buffer.cu_deviceptr(),
+            host.as_ptr().cast::<std::ffi::c_void>(),
+            host.len() * std::mem::size_of::<f32>(),
+            stream.cu_stream(),
+        )
+    };
+    cuda_core::IntoResult::result(status).expect("GPUSharp could not copy an input to the GPU");
+}
+"#
 }
 
 fn write_oxide_project(dir: &Path, rust_source: &str) -> Result<(), Error> {
@@ -414,10 +551,33 @@ mod tests {
         assert!(!source.contains("_module::load("));
         assert!(source.contains("mod gpusharp_calculator_add_module"));
         assert!(source.contains("pub fn gpusharp_calculator_add_kernel"));
+        assert!(source.contains("OnceLock"));
+        assert!(source.contains("gpusharp_context"));
+        assert!(source.contains("fn gpusharp_context()"));
         assert!(source.contains("CudaContext::new(0)"));
+        assert!(source.contains("gpusharp_cuda_module"));
+        assert!(source.contains("cuMemcpyHtoDAsync"));
+        assert!(source.contains("DeviceBuffer::<f32>::zeroed"));
+        assert!(!source.contains("DeviceBuffer::from_host"));
         assert!(source.contains("LaunchConfig::for_num_elems"));
         assert!(source.contains("if len == 0"));
         assert!(source.contains("GPUSharp kernel length does not fit in u32"));
         assert!(source.contains("copy_to_host"));
+
+        let export = export_body(&source, "gpusharp_calculator_add");
+        assert!(export.contains("gpusharp_context()"));
+        assert!(export.contains("gpusharp_calculator_add_loaded()"));
+        assert!(export.contains("gpusharp_take_scratch(len, 2)"));
+        assert!(export.contains("gpusharp_copy_input"));
+        assert!(!export.contains("CudaContext::new"));
+        assert!(!export.contains("gpusharp_load_cuda_module"));
+        assert!(!export.contains("from_host"));
+        assert!(!export.contains("zeroed"));
+    }
+
+    fn export_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let marker = format!("pub unsafe extern \"C\" fn {name}");
+        let start = source.find(&marker).expect("export");
+        &source[start..]
     }
 }

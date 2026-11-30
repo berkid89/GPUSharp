@@ -14,10 +14,40 @@
     <PackageReference Include="GPUSharp" Version="*" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <GpuSharpKernelFileName Condition="$([MSBuild]::IsOSPlatform('Windows'))">gpusharp_kernels.dll</GpuSharpKernelFileName>
+    <GpuSharpKernelFileName Condition="$([MSBuild]::IsOSPlatform('Linux'))">libgpusharp_kernels.so</GpuSharpKernelFileName>
+    <GpuSharpKernelFileName Condition="$([MSBuild]::IsOSPlatform('OSX'))">libgpusharp_kernels.dylib</GpuSharpKernelFileName>
+    <GpuSharpKernelLibrary>$([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', 'obj', '$(Configuration)', '$(TargetFramework)', 'gpusharp', '$(GpuSharpKernelFileName)'))</GpuSharpKernelLibrary>
+  </PropertyGroup>
+
   <ItemGroup>
     <None Update="Assets\input.jpg">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+
+  <!-- GPUSharp 0.2.0 copies the kernel library to this project's bin directory.
+       BenchmarkDotNet runs from a different folder, so publish the library the same way as input.jpg. -->
+  <Target Name="IncludeGpuSharpKernelForBenchmarks" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <None Remove="$(GpuSharpKernelLibrary)" />
+    </ItemGroup>
+    <ItemGroup Condition="Exists('$(GpuSharpKernelLibrary)')">
+      <None Include="$(GpuSharpKernelLibrary)">
+        <Link>$(GpuSharpKernelFileName)</Link>
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+        <Visible>false</Visible>
+      </None>
+    </ItemGroup>
+  </Target>
+
+  <Target Name="CopyGpuSharpKernelToOutput" AfterTargets="CoreCompile" Condition="Exists('$(GpuSharpKernelLibrary)') And '$(TargetDir)' != ''">
+    <Copy
+      SourceFiles="$(GpuSharpKernelLibrary)"
+      DestinationFiles="$(TargetDir)$(GpuSharpKernelFileName)"
+      SkipUnchangedFiles="true" />
+  </Target>
 
 </Project>
